@@ -19,6 +19,13 @@ import {rendererGdkDebug} from './gdkEnv.js';
 import {WindowManager} from './windowManager.js';
 import {PointerForwarder} from './pointerForwarder.js';
 import {WindowStateMonitor} from './windowState.js';
+import {StartupPlaceholder} from './snapshotPolicy.js';
+import {
+    SnapshotStore,
+    SystemBackground,
+    createPlaceholderActor,
+    trace,
+} from './snapshot.js';
 
 const DAEMON_BUS_NAME  = 'org.waywallen.waywallen.Daemon';
 const DAEMON_OBJ_PATH  = '/org/waywallen/waywallen/Daemon';
@@ -47,6 +54,102 @@ export default class WaywallenExtension extends Extension {
         this._daemonUp = false;
         this._busWatchId = 0;
         this._readySigId = 0;
+        this._daemonSeen = false;
+        this._placeholderTimeoutId = 0;
+        this._capturing = new Set();
+    }
+
+    // The daemon's safe mode skipped restoring the wallpaper (see
+    // waywallen's safe_mode.rs): a picture of it would only pretend.
+    _restoreBlocked() {
+        return GLib.file_test(
+            GLib.build_filenamev([GLib.get_user_state_dir(), 'waywallen', 'restore-blocked']),
+            GLib.FileTest.EXISTS);
+    }
+
+    _armPlaceholder() {
+        if (!this._settings.get_boolean('startup-snapshot'))
+            return false;
+        const blocked = this._restoreBlocked();
+        if (blocked)
+            this._systemBackground.restore();
+        if (this._placeholderTimeoutId) {
+            GLib.source_remove(this._placeholderTimeoutId);
+            this._placeholderTimeoutId = 0;
+        }
+        const armed = this._startup.arm(GLib.get_monotonic_time() / 1000,
+            {restoreBlocked: blocked});
+        trace(`placeholder armed=${armed} blocked=${blocked}`);
+        if (!armed)
+            return false;
+        this._placeholderTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+            Math.max(0, Math.ceil(this._startup.deadline - GLib.get_monotonic_time() / 1000)), () => {
+                this._placeholderTimeoutId = 0;
+                if (this._startup.tick(Infinity))
+                    this._cancelPlaceholders();
+                return GLib.SOURCE_REMOVE;
+            });
+        return true;
+    }
+
+    _cancelPlaceholders() {
+        trace(`placeholder cancelled timedOut=${this._startup.timedOut}`);
+        this._override?.cancelPlaceholders();
+        if (this._startup.timedOut) {
+            // No wallpaper came back (cleared, or the restore failed): do not
+            // show this picture again at the next login.
+            this._systemBackground.restore();
+            this._snapshots.removeAll();
+        }
+    }
+
+    _monitorForGeometry(geometry) {
+        for (let i = 0; i < global.display.get_n_monitors(); i++) {
+            const g = global.display.get_monitor_geometry(i);
+            if (g.x === geometry.x && g.y === geometry.y &&
+                g.width === geometry.width && g.height === geometry.height)
+                return i;
+        }
+        return -1;
+    }
+
+    _captureSnapshot(proc, geometry) {
+        if (!this._settings.get_boolean('startup-snapshot'))
+            return;
+        const monitor = this._monitorForGeometry(geometry);
+        const key = `${geometry.x}:${geometry.y}:${geometry.width}:${geometry.height}`;
+        if (monitor < 0 || this._capturing.has(key))
+            return;
+        const actor = global.display.list_all_windows()
+            .filter(w => proc.ownsWindow(w) && w.get_monitor() === monitor)
+            .map(w => w.get_compositor_private())
+            .find(a => a);
+        if (!actor)
+            return;
+        this._capturing.add(key);
+        const startedUs = GLib.get_monotonic_time();
+        this._snapshots.capture(actor, geometry).then(path => {
+            trace(`snapshot saved ${path} in ${(GLib.get_monotonic_time() - startedUs) / 1000} ms`);
+            if (this._settings?.get_boolean('snapshot-system-background') &&
+                monitor === global.display.get_primary_monitor())
+                this._systemBackground.use(path);
+            this._snapshots.removeStale(geometry);
+        }).catch(e => {
+            logError(e, '[waywallen] cannot save the wallpaper snapshot');
+        }).finally(() => this._capturing.delete(key));
+    }
+
+    _onSystemBackgroundChanged() {
+        if (!this._settings.get_boolean('snapshot-system-background')) {
+            this._systemBackground.restore();
+            return;
+        }
+        const primary = global.display.get_primary_monitor();
+        const path = primary >= 0
+            ? this._snapshots.pathFor(global.display.get_monitor_geometry(primary))
+            : null;
+        if (path)
+            this._systemBackground.use(path);
     }
 
     enable() {
@@ -58,7 +161,30 @@ export default class WaywallenExtension extends Extension {
             this._settings.apply();
         }
 
-        this._override = new GnomeShellOverride(this._settings);
+        trace('enable');
+        this._snapshots = new SnapshotStore();
+        this._systemBackground = new SystemBackground(this._settings, this._snapshots);
+        this._startup = new StartupPlaceholder();
+        this._systemBgId = this._settings.connect('changed::snapshot-system-background',
+            () => this._onSystemBackgroundChanged());
+        this._armPlaceholder();
+        const startup = this._startup;
+        const snapshots = this._snapshots;
+        const placeholder = {
+            pathFor: monitorIndex => (startup.showing
+                ? snapshots.pathFor(global.display.get_monitor_geometry(monitorIndex))
+                : null),
+            createActor: (path, monitorIndex) => {
+                trace(`placeholder shown monitor=${monitorIndex}`);
+                startup.shown();
+                return createPlaceholderActor(path, monitorIndex);
+            },
+            revealed: () => {
+                trace('placeholder revealed');
+                startup.revealed();
+            },
+        };
+        this._override = new GnomeShellOverride(this._settings, placeholder);
 
         // Defer renderer spawn + override install until shell startup
         // animation is past, so we don't fight Main.layoutManager's
@@ -83,6 +209,7 @@ export default class WaywallenExtension extends Extension {
         }
         if (!this._isEnabled)
             return;
+        trace('inner-enable');
         this._override.enable();
         this._windowMgr = new WindowManager();
         this._windowMgr.enable();
@@ -108,6 +235,11 @@ export default class WaywallenExtension extends Extension {
 
     _onDaemonAppeared() {
         log('[waywallen] daemon appeared on session bus');
+        trace('daemon appeared');
+        // A daemon (re)start after the first one restores the wallpaper again.
+        if (this._daemonSeen && this._armPlaceholder())
+            this._override?.showPlaceholders();
+        this._daemonSeen = true;
         this._daemonUp = true;
         this._override?.setRendererAvailable(false);
         this._respawnDelayMs = RESPAWN_INITIAL_DELAY_MS;
@@ -167,6 +299,10 @@ export default class WaywallenExtension extends Extension {
         proc.setControlHandler(frame => {
             if (this._currentProc !== proc || !this._override)
                 return;
+            if (frame.type === 'snapshot-hint') {
+                this._captureSnapshot(proc, frame.geometry);
+                return;
+            }
             if (frame.type === 'window-observation-config') {
                 this._winState?.applyConfig(frame.geometry, frame.config);
                 return;
@@ -196,6 +332,9 @@ export default class WaywallenExtension extends Extension {
         this._currentProc.set_env('GTK_A11Y', 'none');
         this._currentProc.set_env('GDK_DEBUG', rendererGdkDebug(GLib.getenv('GDK_DEBUG')));
 
+        trace('spawn renderer');
+        if (GLib.getenv('WAYWALLEN_STARTUP_TRACE'))
+            this._currentProc.set_env('WAYWALLEN_STARTUP_TRACE', '1');
         this._currentProc.spawnv(argv);
         this._override?.setRendererLauncher(this._currentProc);
         this._windowMgr?.setLauncher(this._currentProc);
@@ -209,6 +348,8 @@ export default class WaywallenExtension extends Extension {
             if (this._currentProc !== proc)
                 return;
             this._currentProc = null;
+            if (this._startup?.rendererExited())
+                this._cancelPlaceholders();
             this._override?.setRendererAvailable(false);
             this._override?.setRendererLauncher(null);
             this._override?.resetPresentation();
@@ -260,6 +401,15 @@ export default class WaywallenExtension extends Extension {
             this._readySigId = 0;
         }
         this._daemonUp = false;
+        this._daemonSeen = false;
+        if (this._placeholderTimeoutId) {
+            GLib.source_remove(this._placeholderTimeoutId);
+            this._placeholderTimeoutId = 0;
+        }
+        if (this._systemBgId) {
+            this._settings.disconnect(this._systemBgId);
+            this._systemBgId = 0;
+        }
         if (this._currentProc) {
             this._currentProc.cancellable?.cancel();
             this._currentProc.subprocess?.send_signal(15);

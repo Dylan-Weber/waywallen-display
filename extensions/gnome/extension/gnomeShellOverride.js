@@ -16,8 +16,9 @@ import {PauseEffectKind} from './controlCodec.js';
 const APPLICATION_ID = Wallpaper.APPLICATION_ID;
 
 export class GnomeShellOverride {
-    constructor(settings) {
+    constructor(settings, placeholder = null) {
         this._injection = new InjectionManager();
+        this._placeholder = placeholder;
         this._settings = settings;
         // LiveWallpaper unregisters itself before releasing its actors and callbacks.
         this._wallpaperActors = new Set();
@@ -34,12 +35,14 @@ export class GnomeShellOverride {
             '_createBackgroundActor',
             originalMethod => function () {
                 const backgroundActor = originalMethod.call(this);
+                const replacingLive = this.waywallenActor?.live === true;
                 const role = this._container === Main.layoutManager._backgroundGroup
                     ? Wallpaper.WallpaperRole.Desktop
                     : Wallpaper.WallpaperRole.Other;
                 this.waywallenActor = new Wallpaper.LiveWallpaper(
                     backgroundActor, role, self._rendererAvailable, self._rendererLauncher,
-                    actor => self._wallpaperActors.delete(actor));
+                    actor => self._wallpaperActors.delete(actor), self._placeholder,
+                    replacingLive);
                 self._wallpaperActors.add(this.waywallenActor);
                 if (role === Wallpaper.WallpaperRole.Desktop)
                     self._applyPresentationToActor(this.waywallenActor);
@@ -366,6 +369,18 @@ export class GnomeShellOverride {
         this._rendererAvailable = available;
         for (const actor of this._wallpaperActors) {
             try { actor.setRendererAvailable(available); } catch (_e) {}
+        }
+    }
+
+    showPlaceholders() {
+        for (const actor of this._wallpaperActors) {
+            try { actor.showPlaceholder(); } catch (_e) {}
+        }
+    }
+
+    cancelPlaceholders() {
+        for (const actor of this._wallpaperActors) {
+            try { actor.cancelPlaceholder(); } catch (_e) {}
         }
     }
 

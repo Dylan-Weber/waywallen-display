@@ -71,7 +71,8 @@ function setup() {
     const renderers = [];
     const {MonitorRenderer, dispatchInput} = vm.runInNewContext(
         `${classSource}\n${dispatchSource}\n({MonitorRenderer, dispatchInput})`,
-        {renderers, monitorKey: (_monitor, index) => String(index), logIndexed() {}});
+        {renderers, monitorKey: (_monitor, index) => String(index), logIndexed() {}, trace() {}, GLib: {get_monotonic_time: () => 0},
+            SnapshotHints: class { onBinding() {} onFrame() { return false; } }});
     const writes = [[], []];
     for (const [index, x, scale] of [[0, -1920, 2], [1, 0, 1]]) {
         const monitor = {get_geometry: () => ({x, y: 0, width: 1920, height: 1080})};

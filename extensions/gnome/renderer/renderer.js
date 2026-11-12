@@ -13,6 +13,7 @@ import cairo from 'cairo';
 import system from 'system';
 
 import {encodeControlFrame} from '../controlCodec.js';
+import {SnapshotHints} from '../snapshotPolicy.js';
 
 const {vprintf} = imports.format;
 
@@ -38,6 +39,13 @@ const HS_READY = 6;
 function logIndexed(idx, msg) {
     printerr(`[ww-renderer ${idx}] ${msg}`);
 }
+
+const TRACE = !!GLib.getenv('WAYWALLEN_STARTUP_TRACE');
+function trace(msg) {
+    if (TRACE)
+        printerr(`[waywallen-trace] renderer ${msg} mono=${GLib.get_monotonic_time()}`);
+}
+trace('start');
 
 function addFdWatch(fd, condition, callback) {
     const newSource = GLibUnix?.fd_source_new ?? GLib.unix_fd_source_new;
@@ -129,6 +137,10 @@ class MonitorRenderer {
         this._destroyed = false;
         this._presentation = null;
         this._presentationReady = false;
+        // First wallpaper frame received: the Shell crossfades its startup
+        // snapshot to the live window only then.
+        this._contentReady = false;
+        this._snapshotHints = new SnapshotHints();
         this._pointerMotion = null;
     }
 
@@ -241,6 +253,7 @@ class MonitorRenderer {
 
     _initWaywallen() {
         logIndexed(this._index, `display=${this._displayName} id=${this._instanceId}`);
+        trace(`${this._index} connect`);
         const d = Waywallen.Display.new();
         if (!d.bind_dmabuf_relay())
             throw new Error('bind_dmabuf_relay failed');
@@ -346,6 +359,8 @@ class MonitorRenderer {
         this._texH = h;
         this._fourcc = fourcc;
         this._backend = backend;
+        this._snapshotHints.onBinding(GLib.get_monotonic_time() / 1000);
+        trace(`${this._index} binding ${w}x${h}`);
         logIndexed(this._index,
             `bound shadow ${w}x${h} fourcc=0x${fourcc.toString(16)} ` +
             `count=${count} backend=${backend}`);
@@ -360,6 +375,15 @@ class MonitorRenderer {
 
     _onFrameReady(_bufferGeneration, _idx, _seq) {
         this._frames = (this._frames ?? 0) + 1;
+        if (!this._contentReady && this._texW) {
+            this._contentReady = true;
+            trace(`${this._index} first-frame`);
+            this._updateWindowTitle();
+        }
+        if (this._snapshotHints.onFrame(GLib.get_monotonic_time() / 1000)) {
+            trace(`${this._index} snapshot-hint`);
+            this._writeControl({type: 'snapshot-hint'});
+        }
     }
 
     _controlGeometry() {
@@ -403,6 +427,7 @@ class MonitorRenderer {
             },
         };
         const type = this._presentationReady ? 'presentation-snapshot' : 'connection';
+        trace(`${this._index} ${type} config=${configGeneration}`);
         this._writeControl({type, presentation: this._presentation});
         if (this._diagLabel)
             this._updateDiag();
@@ -441,6 +466,7 @@ class MonitorRenderer {
             keepPosition: true,
             position: [geometry.x, geometry.y],
             presentationReady: this._presentationReady,
+            contentReady: this._contentReady,
         });
         this._window.set_title(`@${APP_ID}!${hint}|${this._index}`);
     }
@@ -606,6 +632,7 @@ function readInputStdin() {
 }
 
 app.connect('activate', () => {
+    trace('activate');
     const display = Gdk.Display.get_default();
     const monitors = display.get_monitors();
     const n = monitors.get_n_items();

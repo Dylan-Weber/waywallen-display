@@ -20,16 +20,26 @@ export const WallpaperRole = Object.freeze({
     Other: 'other',
 });
 
-export function rendererPresentationReady(actor) {
+function rendererHint(actor) {
     const title = actor?.meta_window?.title;
     if (!title?.startsWith(TITLE_PREFIX))
-        return false;
+        return null;
     const payload = title.slice(TITLE_PREFIX.length).split('|', 1)[0];
     try {
-        return JSON.parse(payload).presentationReady === true;
+        return JSON.parse(payload);
     } catch (_e) {
-        return false;
+        return null;
     }
+}
+
+export function rendererPresentationReady(actor) {
+    return rendererHint(actor)?.presentationReady === true;
+}
+
+// Whether the renderer window shows a wallpaper frame yet. Renderers that
+// predate the hint report undefined and are treated as ready.
+function rendererContentReady(actor) {
+    return rendererHint(actor)?.contentReady !== false;
 }
 
 const FADE_IN_MS = 800;
@@ -37,7 +47,7 @@ const FADE_IN_MS = 800;
 export const LiveWallpaper = GObject.registerClass(
 class LiveWallpaper extends St.Widget {
     _init(backgroundActor, role = WallpaperRole.Other, rendererAvailable = false,
-        rendererLauncher = null, onDestroyed = null) {
+        rendererLauncher = null, onDestroyed = null, placeholder = null, instantReveal = false) {
         super._init({
             // FixedLayout: we position the clone ourselves in vfunc_allocate
             // (top-left origin, scaled to fill). BinLayout centered the
@@ -62,6 +72,16 @@ class LiveWallpaper extends St.Widget {
         this._blurController = null;
         this._wwDestroyed = false;
         this._onDestroyed = onDestroyed;
+        // Startup snapshot shown instead of black until the first live frame
+        // (see snapshotPolicy.js). Desktop only.
+        this._placeholder = role === WallpaperRole.Desktop ? placeholder : null;
+        this._placeholderActor = null;
+        // Replacing a wallpaper that already shows live frames (GNOME swaps
+        // background actors when its own background setting changes).
+        this._instantReveal = instantReveal;
+        this._revealed = false;
+        this._titleWindow = null;
+        this._titleId = 0;
         this._destroyId = this.connect('destroy', () => this._cleanup());
         this._backgroundDestroyId = backgroundActor.connect('destroy', () => {
             // The parent is disposing; do not read its content during child teardown.
@@ -80,7 +100,110 @@ class LiveWallpaper extends St.Widget {
         this._pollId = 0;
         if (this._role === WallpaperRole.Desktop)
             this.set_style('background-color: black;');
+        this._ensurePlaceholder();
         this._tryAttach();
+    }
+
+    _ensurePlaceholder() {
+        if (this._placeholderActor || !this._placeholder)
+            return;
+        const path = this._placeholder.pathFor(this._monitorIndex);
+        if (!path)
+            return;
+        const actor = this._placeholder.createActor(path, this._monitorIndex);
+        if (!actor)
+            return;
+        this._placeholderActor = actor;
+        actor.add_constraint(new Clutter.BindConstraint({
+            source: this,
+            coordinate: Clutter.BindCoordinate.SIZE,
+        }));
+        // Under a live clone, if one is already up (daemon restart).
+        if (this._cloneActor)
+            this.insert_child_below(actor, this._cloneActor);
+        else
+            this.add_child(actor);
+    }
+
+    // The extension armed placeholders again (daemon restart).
+    showPlaceholder() {
+        if (!this._wwDestroyed)
+            this._ensurePlaceholder();
+    }
+
+    _dropPlaceholder() {
+        const actor = this._placeholderActor;
+        this._placeholderActor = null;
+        if (actor) {
+            try { actor.destroy(); } catch (_e) {}
+        }
+    }
+
+    // The placeholder gave up (timeout, renderer died, safe mode): show
+    // whatever the renderer has, as without a placeholder.
+    cancelPlaceholder() {
+        if (this._wwDestroyed || !this._placeholderActor)
+            return;
+        this._unwatchTitle();
+        const actor = this._placeholderActor;
+        this._placeholderActor = null;
+        actor.ease({
+            opacity: 0,
+            duration: FADE_IN_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onComplete: () => {
+                try { actor.destroy(); } catch (_e) {}
+            },
+        });
+        if (this._cloneActor)
+            this._revealClone(false);
+    }
+
+    _watchTitle(renderer) {
+        this._unwatchTitle();
+        this._titleWindow = renderer.meta_window;
+        this._titleId = this._titleWindow.connect('notify::title', () => {
+            if (this._sourceActor === renderer && rendererContentReady(renderer)) {
+                this._unwatchTitle();
+                this._revealClone(true);
+            }
+        });
+    }
+
+    _unwatchTitle() {
+        if (this._titleWindow && this._titleId) {
+            try { this._titleWindow.disconnect(this._titleId); } catch (_e) {}
+        }
+        this._titleWindow = null;
+        this._titleId = 0;
+    }
+
+    get live() {
+        return !!this._cloneActor && this._revealed;
+    }
+
+    _revealClone(fromPlaceholder) {
+        const clone = this._cloneActor;
+        if (!clone)
+            return;
+        this.opacity = 255;
+        this._revealed = true;
+        if (this._instantReveal && !this._placeholderActor) {
+            this._instantReveal = false;
+            clone.opacity = 255;
+            return;
+        }
+        clone.ease({
+            opacity: 255,
+            duration: FADE_IN_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onComplete: () => {
+                if (this._cloneActor !== clone || !fromPlaceholder || !this._placeholderActor)
+                    return;
+                this._dropPlaceholder();
+                this._placeholder?.revealed();
+            },
+        });
     }
 
     // Report no preferred size: the clone's natural (monitor) size would
@@ -141,11 +264,10 @@ class LiveWallpaper extends St.Widget {
                 this._applyPresentation();
             }
             this.opacity = 255;
-            this._cloneActor.ease({
-                opacity: 255,
-                duration: FADE_IN_MS,
-                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            });
+            if (this._placeholderActor && !rendererContentReady(renderer))
+                this._watchTitle(renderer);
+            else
+                this._revealClone(true);
             // Black out the gsettings placeholder behind us (see _dimBackdrop).
             this._dimBackdrop(true);
             // No redraw timer: Clutter.Clone repaints on the source's
@@ -158,7 +280,8 @@ class LiveWallpaper extends St.Widget {
     _schedulePoll() {
         if (this._wwDestroyed || this._pollId !== 0 || !this._rendererAvailable)
             return;
-        this._pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+        // Short: at login the first frame can be ready right after the window.
+        this._pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
             this._pollId = 0;
             if (!this._cloneActor)
                 this._tryAttach();
@@ -207,6 +330,8 @@ class LiveWallpaper extends St.Widget {
     }
 
     _detachRenderer() {
+        this._unwatchTitle();
+        this._revealed = false;
         if (this._sourceActor && this._sourceDestroyId)
             this._sourceActor.disconnect(this._sourceDestroyId);
         this._sourceActor = null;
@@ -250,12 +375,10 @@ class LiveWallpaper extends St.Widget {
             return;
         }
         if (this._cloneActor) {
-            this.opacity = 255;
-            this._cloneActor.ease({
-                opacity: 255,
-                duration: FADE_IN_MS,
-                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            });
+            if (this._placeholderActor && !rendererContentReady(this._sourceActor))
+                this._watchTitle(this._sourceActor);
+            else
+                this._revealClone(true);
             this._dimBackdrop(true);
             return;
         }
@@ -336,6 +459,7 @@ class LiveWallpaper extends St.Widget {
         onDestroyed?.(this);
         this._cancelPoll();
         this._detachRenderer();
+        this._dropPlaceholder();
         this._dimBackdrop(false);
         if (this._backgroundActor && this._backgroundDestroyId)
             this._backgroundActor.disconnect(this._backgroundDestroyId);

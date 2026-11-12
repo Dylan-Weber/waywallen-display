@@ -59,6 +59,8 @@ set(_ext_files
     extension/blur.js
     extension/gnomeShellOverride.js
     extension/wallpaper.js
+    extension/snapshot.js
+    extension/snapshotPolicy.js
     extension/windowManager.js
     extension/pointerForwarder.js
     extension/windowState.js
