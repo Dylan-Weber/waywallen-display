@@ -62,9 +62,27 @@ export default class WaywallenExtension extends Extension {
     // The daemon's safe mode skipped restoring the wallpaper (see
     // waywallen's safe_mode.rs): a picture of it would only pretend.
     _restoreBlocked() {
-        return GLib.file_test(
-            GLib.build_filenamev([GLib.get_user_state_dir(), 'waywallen', 'restore-blocked']),
+        const marker = name => GLib.file_test(
+            GLib.build_filenamev([GLib.get_user_state_dir(), 'waywallen', name]),
             GLib.FileTest.EXISTS);
+        if (marker('restore-blocked'))
+            return true;
+        // The Shell usually enables before the daemon starts: a `running`
+        // marker without a daemon is the previous run's, left by a crash,
+        // and the daemon is about to block the restore.
+        return marker('running') && !this._daemonOnBus();
+    }
+
+    _daemonOnBus() {
+        try {
+            const [owned] = Gio.DBus.session.call_sync('org.freedesktop.DBus',
+                '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner',
+                new GLib.Variant('(s)', [DAEMON_BUS_NAME]), new GLib.VariantType('(b)'),
+                Gio.DBusCallFlags.NONE, 1000, null).deepUnpack();
+            return owned;
+        } catch (_e) {
+            return false;
+        }
     }
 
     _armPlaceholder() {
@@ -239,6 +257,13 @@ export default class WaywallenExtension extends Extension {
         // A daemon (re)start after the first one restores the wallpaper again.
         if (this._daemonSeen && this._armPlaceholder())
             this._override?.showPlaceholders();
+        // The daemon writes its safe-mode marker before taking its bus name.
+        else if (!this._daemonSeen && this._startup.deadline !== null && this._restoreBlocked()) {
+            this._startup.arm(0, {restoreBlocked: true});
+            this._systemBackground.restore();
+            trace('placeholder cancelled: safe mode');
+            this._override?.cancelPlaceholders();
+        }
         this._daemonSeen = true;
         this._daemonUp = true;
         this._override?.setRendererAvailable(false);
