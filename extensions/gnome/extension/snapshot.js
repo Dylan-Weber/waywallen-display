@@ -81,9 +81,12 @@ export class SnapshotStore {
     }
 
     // Older pictures of this monitor, once nothing points at them any more.
-    removeStale(geometry) {
-        for (const name of staleSnapshots(this._names(), geometry))
-            this._remove(name);
+    removeStale(geometry, keepUri = null) {
+        for (const name of staleSnapshots(this._names(), geometry)) {
+            const file = Gio.File.new_for_path(GLib.build_filenamev([this._dir, name]));
+            if (file.get_uri() !== keepUri)
+                this._remove(name);
+        }
     }
 
     removeAll() {
@@ -108,11 +111,37 @@ export function createPlaceholderActor(path, monitorIndex) {
 
 // org.gnome.desktop.background pointed at the snapshot, with the user's own
 // pictures kept in the extension settings to be put back.
+//
+// A change makes GNOME swap its background actors with a fade, and over the
+// live wallpaper that fade dims it visibly for a moment. New pictures are
+// therefore only queued, and written while the screen is locked (or when
+// the user turns the option on).
 export class SystemBackground {
     constructor(settings, store) {
         this._settings = settings;
         this._store = store;
         this._background = new Gio.Settings({schema_id: BACKGROUND_SCHEMA});
+        this._pending = null;
+    }
+
+    get pending() {
+        return this._pending;
+    }
+
+    // The picture GNOME shows now.
+    get currentUri() {
+        return this._background.get_string(BACKGROUND_KEYS[0]);
+    }
+
+    queue(path) {
+        this._pending = path;
+    }
+
+    flush() {
+        const path = this._pending;
+        this._pending = null;
+        if (path && GLib.file_test(path, GLib.FileTest.EXISTS))
+            this.use(path);
     }
 
     use(path) {
@@ -121,19 +150,25 @@ export class SystemBackground {
         if (!current.every(uri => this._store.owns(uri)))
             this._settings.set_strv('saved-background', current);
         const uri = Gio.File.new_for_path(path).get_uri();
+        // One change, so GNOME swaps its background actors once.
+        this._background.delay();
         for (const k of BACKGROUND_KEYS)
             this._background.set_string(k, uri);
+        this._background.apply();
     }
 
     restore() {
+        this._pending = null;
         const saved = this._settings.get_strv('saved-background');
         if (saved.length !== BACKGROUND_KEYS.length)
             return;
         const current = BACKGROUND_KEYS.map(k => this._background.get_string(k));
+        this._background.delay();
         BACKGROUND_KEYS.forEach((k, i) => {
             if (this._store.owns(current[i]))
                 this._background.set_string(k, saved[i]);
         });
+        this._background.apply();
         this._settings.set_strv('saved-background', []);
     }
 }

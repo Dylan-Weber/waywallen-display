@@ -149,9 +149,13 @@ export default class WaywallenExtension extends Extension {
         this._snapshots.capture(actor, geometry).then(path => {
             trace(`snapshot saved ${path} in ${(GLib.get_monotonic_time() - startedUs) / 1000} ms`);
             if (this._settings?.get_boolean('snapshot-system-background') &&
-                monitor === global.display.get_primary_monitor())
-                this._systemBackground.use(path);
-            this._snapshots.removeStale(geometry);
+                monitor === global.display.get_primary_monitor()) {
+                this._systemBackground.queue(path);
+                if (Main.sessionMode.isLocked)
+                    this._systemBackground.flush();
+            }
+            // Keep the picture GNOME still shows until the queued one is written.
+            this._snapshots.removeStale(geometry, this._systemBackground.currentUri);
         }).catch(e => {
             logError(e, '[waywallen] cannot save the wallpaper snapshot');
         }).finally(() => this._capturing.delete(key));
@@ -186,6 +190,11 @@ export default class WaywallenExtension extends Extension {
         this._systemBgId = this._settings.connect('changed::snapshot-system-background',
             () => this._onSystemBackgroundChanged());
         this._armPlaceholder();
+        // Swap the GNOME background to the newest picture behind the lock screen.
+        this._sessionModeId = Main.sessionMode.connect('updated', () => {
+            if (Main.sessionMode.isLocked)
+                this._systemBackground?.flush();
+        });
         const startup = this._startup;
         const snapshots = this._snapshots;
         const placeholder = {
@@ -435,6 +444,11 @@ export default class WaywallenExtension extends Extension {
             this._settings.disconnect(this._systemBgId);
             this._systemBgId = 0;
         }
+        if (this._sessionModeId) {
+            Main.sessionMode.disconnect(this._sessionModeId);
+            this._sessionModeId = 0;
+        }
+        this._systemBackground?.flush();
         if (this._currentProc) {
             this._currentProc.cancellable?.cancel();
             this._currentProc.subprocess?.send_signal(15);
