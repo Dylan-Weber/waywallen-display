@@ -19,6 +19,14 @@ const BUTTON_CODE = {
     9: 0x114,  // BTN_EXTRA
 };
 
+// Clutter.ModifierType button masks of global.get_pointer(), with the code
+// of the button each one stands for.
+const BUTTON_MASKS = [
+    [1 << 8, 0x110],   // BUTTON1_MASK, BTN_LEFT
+    [1 << 9, 0x112],   // BUTTON2_MASK, BTN_MIDDLE
+    [1 << 10, 0x111],  // BUTTON3_MASK, BTN_RIGHT
+];
+
 export class PointerForwarder {
     constructor() {
         this._launcher = null;
@@ -26,11 +34,13 @@ export class PointerForwarder {
         this._pollId = 0;
         this._monitorsId = 0;
         this._lastPointer = null;
+        this._heldButtons = 0;
     }
 
     setLauncher(launcher) {
         this._launcher = launcher;
         this._lastPointer = null;
+        this._heldButtons = 0;
         this._syncPointer();
     }
 
@@ -69,13 +79,32 @@ export class PointerForwarder {
     _syncPointer() {
         if (!this._launcher?.running)
             return;
-        const [gx, gy] = global.get_pointer();
+        const [gx, gy, mods] = global.get_pointer();
         const x = gx | 0;
         const y = gy | 0;
+        this._syncButtons(x, y, mods | 0);
         if (this._lastPointer?.[0] === x && this._lastPointer?.[1] === y)
             return;
         this._lastPointer = [x, y];
         this._launcher.writeStdin(`M ${x} ${y} ${GLib.get_monotonic_time()}\n`);
+    }
+
+    // No captured-event is delivered for clicks that land on a client window
+    // (the desktop-icons window covers the desktop), so the buttons are also
+    // read from the sampled modifier mask: one press or release per change.
+    _syncButtons(x, y, mods) {
+        if (Main.overview.visible)
+            return;
+        const held = mods & BUTTON_MASKS.reduce((all, [mask]) => all | mask, 0);
+        if (held === this._heldButtons)
+            return;
+        const ts = GLib.get_monotonic_time();
+        for (const [mask, code] of BUTTON_MASKS) {
+            if ((held & mask) === (this._heldButtons & mask))
+                continue;
+            this._launcher.writeStdin(`B ${x} ${y} ${code} ${held & mask ? 1 : 0} ${ts}\n`);
+        }
+        this._heldButtons = held;
     }
 
     _onEvent(event) {
@@ -92,9 +121,13 @@ export class PointerForwarder {
         switch (event.type()) {
         case Clutter.EventType.BUTTON_PRESS:
         case Clutter.EventType.BUTTON_RELEASE: {
+            // Left, middle and right come from the sampled mask; the side
+            // buttons are only seen here.
             const code = BUTTON_CODE[event.get_button()];
-            if (!code)
+            if (!code || BUTTON_MASKS.some(([, c]) => c === code)) {
+                this._syncPointer();
                 return PROPAGATE;
+            }
             const [x, y] = event.get_coords();
             const pressed = event.type() === Clutter.EventType.BUTTON_PRESS ? 1 : 0;
             line = `B ${x | 0} ${y | 0} ${code} ${pressed} ${ts}\n`;
