@@ -480,7 +480,7 @@ test('the pointer is polled every 4 ms and motion events cannot flood the sampli
     s.forwarder.disable();
 });
 
-test('the renderer passes on only the newest of motion lines that arrive within 4 ms', () => {
+test('the renderer passes on only the newest of motion lines that arrive within 6 ms', () => {
     const s = setup();
     s.advance(10000);
     const first = s.writes[1].length;
@@ -491,7 +491,7 @@ test('the renderer passes on only the newest of motion lines that arrive within 
     s.dispatchInput('M 13 10 4');
     assert.equal(s.writes[1].length, first + 1, 'the burst waits');
     assert.equal(s.rendererTimers.size, 1);
-    s.advance(4000);
+    s.advance(6000);
     s.runRendererTimers();
     assert.equal(s.writes[1].length, first + 2);
     assert.deepEqual(s.writes[1].at(-1), [13, 10], 'only the newest position is sent');

@@ -583,9 +583,9 @@ let renderers = [];
 let dragRenderer = null;
 const heldButtons = new Set();
 
-// Motion is passed on at most once per MOTION_MIN_US, and only the newest position of a burst: a backlog of
+// Motion is passed on at most once per MOTION_MIN_US (6 ms), and only the newest position of a burst: a backlog of
 // stale positions would make the wallpaper's cursor lag behind the real one by as long as the backlog is deep.
-const MOTION_MIN_US = 4000;
+const MOTION_MIN_US = 6000;
 let lastMotionUs = 0;
 let pendingMotion = null;
 let pendingMotionId = 0;
