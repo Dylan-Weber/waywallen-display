@@ -6,6 +6,7 @@
 
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const POINTER_POLL_MS = 16;
@@ -35,12 +36,14 @@ export class PointerForwarder {
         this._monitorsId = 0;
         this._lastPointer = null;
         this._heldButtons = 0;
+        this._forwardedButtons = 0;
     }
 
     setLauncher(launcher) {
         this._launcher = launcher;
         this._lastPointer = null;
         this._heldButtons = 0;
+        this._forwardedButtons = 0;
         this._syncPointer();
     }
 
@@ -89,9 +92,25 @@ export class PointerForwarder {
         this._launcher.writeStdin(`M ${x} ${y} ${GLib.get_monotonic_time()}\n`);
     }
 
+    // True over the background or a desktop window (Desktop Icons NG), false over app windows and
+    // Shell UI such as the top bar: a click only counts for the wallpaper when nothing is in front of it.
+    _overWallpaper(x, y) {
+        for (let actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+            actor; actor = actor.get_parent()) {
+            if (actor instanceof Meta.WindowActor)
+                return actor.meta_window.get_window_type() === Meta.WindowType.DESKTOP;
+            if (actor === global.window_group || actor === Main.layoutManager._backgroundGroup)
+                return true;
+        }
+        return false;
+    }
+
     // No captured-event is delivered for clicks that land on a client window
     // (the desktop-icons window covers the desktop), so the buttons are also
     // read from the sampled modifier mask: one press or release per change.
+    // A press is only forwarded when it lands on the wallpaper itself; every
+    // forwarded press is released, wherever the pointer is by then, and an
+    // ignored one stays ignored until it is released.
     _syncButtons(x, y, mods) {
         if (Main.overview.visible)
             return;
@@ -99,10 +118,23 @@ export class PointerForwarder {
         if (held === this._heldButtons)
             return;
         const ts = GLib.get_monotonic_time();
+        let overWallpaper = null;
         for (const [mask, code] of BUTTON_MASKS) {
-            if ((held & mask) === (this._heldButtons & mask))
+            const wasHeld = this._heldButtons & mask;
+            const isHeld = held & mask;
+            if (wasHeld === isHeld)
                 continue;
-            this._launcher.writeStdin(`B ${x} ${y} ${code} ${held & mask ? 1 : 0} ${ts}\n`);
+            if (isHeld) {
+                overWallpaper ??= this._overWallpaper(x, y);
+                if (!overWallpaper)
+                    continue;
+                this._forwardedButtons |= mask;
+            } else {
+                if (!(this._forwardedButtons & mask))
+                    continue;
+                this._forwardedButtons &= ~mask;
+            }
+            this._launcher.writeStdin(`B ${x} ${y} ${code} ${isHeld ? 1 : 0} ${ts}\n`);
         }
         this._heldButtons = held;
     }
@@ -130,6 +162,8 @@ export class PointerForwarder {
             }
             const [x, y] = event.get_coords();
             const pressed = event.type() === Clutter.EventType.BUTTON_PRESS ? 1 : 0;
+            if (pressed && !this._overWallpaper(x, y))
+                return PROPAGATE;
             line = `B ${x | 0} ${y | 0} ${code} ${pressed} ${ts}\n`;
             break;
         }

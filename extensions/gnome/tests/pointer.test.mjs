@@ -27,7 +27,16 @@ function setup() {
     let timestamp = 0;
     let position = [-1800, 100];
     let mods = 0;
+    class WindowActor {
+        constructor(type) { this.type = type; this.meta_window = {get_window_type: () => type}; }
+        get_parent() { return windowGroup; }
+    }
+    const windowGroup = {get_parent: () => null};
+    const Meta = {WindowActor, WindowType: {NORMAL: 'normal', DESKTOP: 'desktop', DOCK: 'dock'}};
+    // What the pointer is over: the desktop window group (background), or a window of a type, or the top bar.
+    let under = windowGroup;
     const stage = new Signals();
+    stage.get_actor_at_pos = () => under;
     const layoutManager = new Signals();
     const Main = {layoutManager, overview: {visible: false}};
     const GLib = {
@@ -43,6 +52,7 @@ function setup() {
     };
     const Clutter = {
         EVENT_PROPAGATE: 'propagate',
+        PickMode: {REACTIVE: 1},
         EventType: {MOTION: 'motion', BUTTON_PRESS: 'press', BUTTON_RELEASE: 'release', SCROLL: 'scroll'},
         ScrollDirection: {UP: 0, DOWN: 1, LEFT: 2, RIGHT: 3, SMOOTH: 4},
     };
@@ -50,7 +60,7 @@ function setup() {
         .replace(/^import .*;\n/gm, '')
         .replace('export class PointerForwarder', 'class PointerForwarder');
     const Forwarder = vm.runInNewContext(`${forwarderSource}\nPointerForwarder`, {
-        Main, GLib, Clutter, global: {stage, get_pointer: () => [...position, mods]},
+        Main, GLib, Clutter, Meta, global: {stage, window_group: windowGroup, get_pointer: () => [...position, mods]},
     });
 
     // Exercise the GJS renderer's actual input routing and motion methods
@@ -82,6 +92,7 @@ function setup() {
         forwarder, launcher, renderers, writes, lines, timers, stage, Main,
         move(x, y) { position = [x, y]; },
         setMods(value) { mods = value; },
+        over(kind) { under = kind === 'desktop' ? windowGroup : kind === 'desktop-window' ? new WindowActor('desktop'): kind === 'bar_' ? null : kind === 'bar' ? {get_parent: () => null} : new WindowActor(kind); },
         tick() { for (const callback of timers.values()) assert.equal(callback(), true); },
     };
 }
@@ -193,5 +204,86 @@ test('the sampled mask ignores buttons while the overview is open', () => {
     s.setMods(BUTTON2);
     s.tick();
     assert.equal(s.lines.filter(l => l.startsWith('B')).length, 0);
+    s.forwarder.disable();
+});
+
+test('a click on a window in front of the wallpaper is not a wallpaper click', () => {
+    const s = setup();
+    s.move(100, 150);
+    s.tick();
+    s.lines.length = 0;
+
+    s.over('normal');
+    s.setMods(BUTTON1);
+    s.tick();
+    s.setMods(0);
+    s.tick();
+    assert.deepEqual(s.lines.filter(l => l.startsWith('B')), [], 'neither press nor release is forwarded');
+
+    s.over('bar');
+    s.setMods(BUTTON1);
+    s.tick();
+    s.setMods(0);
+    s.tick();
+    assert.deepEqual(s.lines.filter(l => l.startsWith('B')), [], 'Shell UI such as the top bar is not the wallpaper');
+    s.forwarder.disable();
+});
+
+test('the desktop window and the bare background count as the wallpaper', () => {
+    const s = setup();
+    s.move(100, 150);
+    s.tick();
+    s.lines.length = 0;
+    s.over('desktop');
+    s.setMods(BUTTON1);
+    s.tick();
+    s.setMods(0);
+    s.tick();
+    assert.equal(s.lines.filter(l => l.startsWith('B')).length, 2);
+
+    // Desktop Icons NG is a client window of the DESKTOP type.
+    s.over('desktop-window');
+    s.setMods(BUTTON3);
+    s.tick();
+    s.setMods(0);
+    s.tick();
+    assert.equal(s.lines.filter(l => l.startsWith('B')).length, 4);
+    s.forwarder.disable();
+});
+
+test('an accepted press is always released, even over a window', () => {
+    const s = setup();
+    s.move(100, 150);
+    s.tick();
+    s.lines.length = 0;
+    s.setMods(BUTTON1);
+    s.tick();
+    s.move(120, 150);
+    s.over('normal');
+    s.tick();
+    s.setMods(0);
+    s.tick();
+    const buttons = s.lines.filter(l => l.startsWith('B'));
+    assert.equal(buttons.length, 2);
+    assert.match(buttons[1], /^B 120 150 272 0 /);
+    // motion keeps flowing while the pointer is over the window
+    assert.ok(s.lines.some(l => l.startsWith('M 120 150')));
+    s.forwarder.disable();
+});
+
+test('a press that was ignored over a window stays ignored when the pointer moves back to the desktop', () => {
+    const s = setup();
+    s.move(100, 150);
+    s.tick();
+    s.lines.length = 0;
+    s.over('normal');
+    s.setMods(BUTTON1);
+    s.tick();
+    s.over('desktop');
+    s.move(130, 150);
+    s.tick();
+    s.setMods(0);
+    s.tick();
+    assert.deepEqual(s.lines.filter(l => l.startsWith('B')), []);
     s.forwarder.disable();
 });
