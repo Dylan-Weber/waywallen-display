@@ -11,6 +11,9 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const POINTER_POLL_MS = 16;
 
+// With infinite drags the cursor is warped this far inside the opposite edge.
+const WRAP_INSET = 2;
+
 // Clutter button number → Linux input event code.
 const BUTTON_CODE = {
     1: 0x110,  // BTN_LEFT
@@ -29,7 +32,8 @@ const BUTTON_MASKS = [
 ];
 
 export class PointerForwarder {
-    constructor() {
+    constructor(settings = null) {
+        this._settings = settings;
         this._launcher = null;
         this._capturedId = 0;
         this._pollId = 0;
@@ -37,6 +41,9 @@ export class PointerForwarder {
         this._lastPointer = null;
         this._heldButtons = 0;
         this._forwardedButtons = 0;
+        // Virtual position = real position + offset; wrapping the cursor changes the real one only.
+        this._offset = [0, 0];
+        this._wrapFailed = false;
     }
 
     setLauncher(launcher) {
@@ -44,6 +51,7 @@ export class PointerForwarder {
         this._lastPointer = null;
         this._heldButtons = 0;
         this._forwardedButtons = 0;
+        this._offset = [0, 0];
         this._syncPointer();
     }
 
@@ -86,10 +94,55 @@ export class PointerForwarder {
         const x = gx | 0;
         const y = gy | 0;
         this._syncButtons(x, y, mods | 0);
-        if (this._lastPointer?.[0] === x && this._lastPointer?.[1] === y)
+        const vx = x + this._offset[0];
+        const vy = y + this._offset[1];
+        this._wrapAtEdge(x, y);
+        if (this._lastPointer?.[0] === vx && this._lastPointer?.[1] === vy)
             return;
-        this._lastPointer = [x, y];
-        this._launcher.writeStdin(`M ${x} ${y} ${GLib.get_monotonic_time()}\n`);
+        this._lastPointer = [vx, vy];
+        this._launcher.writeStdin(`M ${vx} ${vy} ${GLib.get_monotonic_time()}\n`);
+    }
+
+    _inAnyMonitor(x, y) {
+        return Main.layoutManager.monitors.some(m =>
+            x >= m.x && y >= m.y && x < m.x + m.width && y < m.y + m.height);
+    }
+
+    // Infinite drags: while a button the wallpaper owns is held, a cursor pushed against an outer edge
+    // of the screen is warped to the opposite side, and the offset keeps the position the wallpaper
+    // sees continuous, so the drag never runs out of room.
+    _wrapAtEdge(x, y) {
+        if (!this._forwardedButtons || this._wrapFailed ||
+            !this._settings?.get_boolean('infinite-drag'))
+            return;
+        const monitors = Main.layoutManager.monitors;
+        if (!monitors?.length)
+            return;
+        const left = Math.min(...monitors.map(m => m.x));
+        const top = Math.min(...monitors.map(m => m.y));
+        const right = Math.max(...monitors.map(m => m.x + m.width)) - 1;
+        const bottom = Math.max(...monitors.map(m => m.y + m.height)) - 1;
+        let nx = x;
+        let ny = y;
+        if (!this._inAnyMonitor(x + WRAP_INSET, y))
+            nx = left + WRAP_INSET;
+        else if (!this._inAnyMonitor(x - WRAP_INSET, y))
+            nx = right - WRAP_INSET;
+        if (!this._inAnyMonitor(x, y + WRAP_INSET))
+            ny = top + WRAP_INSET;
+        else if (!this._inAnyMonitor(x, y - WRAP_INSET))
+            ny = bottom - WRAP_INSET;
+        // The far side must be on a screen, or the cursor would be left in a gap of the layout.
+        if ((nx === x && ny === y) || !this._inAnyMonitor(nx, ny))
+            return;
+        try {
+            global.stage.context.get_backend().get_default_seat().warp_pointer(nx, ny);
+        } catch (e) {
+            this._wrapFailed = true;
+            console.error(`waywallen: infinite drag cannot warp the pointer: ${e}`);
+            return;
+        }
+        this._offset = [this._offset[0] + x - nx, this._offset[1] + y - ny];
     }
 
     // True over the background or a desktop window (Desktop Icons NG), false over app windows and
@@ -134,9 +187,11 @@ export class PointerForwarder {
                     continue;
                 this._forwardedButtons &= ~mask;
             }
-            this._launcher.writeStdin(`B ${x} ${y} ${code} ${isHeld ? 1 : 0} ${ts}\n`);
+            this._launcher.writeStdin(`B ${x + this._offset[0]} ${y + this._offset[1]} ${code} ${isHeld ? 1 : 0} ${ts}\n`);
         }
         this._heldButtons = held;
+        if (!this._forwardedButtons)
+            this._offset = [0, 0];
     }
 
     _onEvent(event) {

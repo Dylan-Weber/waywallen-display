@@ -46,6 +46,16 @@ export default class WaywallenPrefs extends ExtensionPreferences {
         idRow.add_suffix(regen);
         group.add(idRow);
 
+        // --- Pointer ---
+        const pointerGroup = new Adw.PreferencesGroup({title: _('Pointer')});
+        page.add(pointerGroup);
+        const dragRow = new Adw.SwitchRow({
+            title: _('Infinite drags'),
+            subtitle: _('Dragging on the wallpaper carries on past the screen edge: the pointer wraps to the opposite side.'),
+        });
+        settings.bind('infinite-drag', dragRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        pointerGroup.add(dragRow);
+
         // --- Overview ---
         // The live wallpaper in the Activities overview: sharp behind the
         // workspace previews, optionally blurred like Blur my Shell.

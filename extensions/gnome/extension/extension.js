@@ -85,7 +85,7 @@ export default class WaywallenExtension extends Extension {
         this._override.enable();
         this._windowMgr = new WindowManager();
         this._windowMgr.enable();
-        this._pointer = new PointerForwarder();
+        this._pointer = new PointerForwarder(this._settings);
         this._pointer.enable();
         this._winState = new WindowStateMonitor();
         this._winState.enable();

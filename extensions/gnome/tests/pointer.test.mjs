@@ -21,7 +21,12 @@ class Signals {
     }
 }
 
-function setup() {
+const TWO_MONITORS = [
+    {x: -1920, y: 0, width: 1920, height: 1080},
+    {x: 0, y: 0, width: 1920, height: 1080},
+];
+
+function setup({infinite = false, monitors = TWO_MONITORS} = {}) {
     const timers = new Map();
     let nextTimer = 1;
     let timestamp = 0;
@@ -38,6 +43,9 @@ function setup() {
     const stage = new Signals();
     stage.get_actor_at_pos = () => under;
     const layoutManager = new Signals();
+    layoutManager.monitors = monitors;
+    const warps = [];
+    stage.context = {get_backend: () => ({get_default_seat: () => ({warp_pointer(x, y) { warps.push([x, y]); position = [x, y]; }})})};
     const Main = {layoutManager, overview: {visible: false}};
     const GLib = {
         PRIORITY_DEFAULT: 0,
@@ -62,6 +70,7 @@ function setup() {
     const Forwarder = vm.runInNewContext(`${forwarderSource}\nPointerForwarder`, {
         Main, GLib, Clutter, Meta, global: {stage, window_group: windowGroup, get_pointer: () => [...position, mods]},
     });
+    const settings = {get_boolean: key => key === 'infinite-drag' && infinite};
 
     // Exercise the GJS renderer's actual input routing and motion methods
     // without creating GTK windows or starting the application.
@@ -85,11 +94,11 @@ function setup() {
         lines.push(line);
         dispatchInput(line.trim());
     }};
-    const forwarder = new Forwarder();
+    const forwarder = new Forwarder(settings);
     forwarder.enable();
     forwarder.setLauncher(launcher);
     return {
-        forwarder, launcher, renderers, writes, lines, timers, stage, Main,
+        forwarder, launcher, renderers, writes, lines, timers, stage, Main, warps,
         move(x, y) { position = [x, y]; },
         setMods(value) { mods = value; },
         over(kind) { under = kind === 'desktop' ? windowGroup : kind === 'desktop-window' ? new WindowActor('desktop'): kind === 'bar_' ? null : kind === 'bar' ? {get_parent: () => null} : new WindowActor(kind); },
@@ -286,4 +295,154 @@ test('a press that was ignored over a window stays ignored when the pointer move
     s.tick();
     assert.deepEqual(s.lines.filter(l => l.startsWith('B')), []);
     s.forwarder.disable();
+});
+
+const motions = s => s.lines.filter(l => l.startsWith('M')).map(l => l.split(' ').slice(1, 3).join(' '));
+
+test('without the setting a drag at the screen edge is not wrapped', () => {
+    const s = setup();
+    s.move(1000, 500);
+    s.tick();
+    s.setMods(BUTTON1);
+    s.tick();
+    s.move(1919, 500);
+    s.tick();
+    assert.deepEqual(s.warps, []);
+    assert.deepEqual(motions(s).at(-1), '1919 500');
+    s.forwarder.disable();
+});
+
+test('with the setting a drag past the right edge wraps the cursor and keeps counting', () => {
+    const s = setup({infinite: true});
+    s.move(1000, 500);
+    s.tick();
+    s.setMods(BUTTON1);
+    s.tick();
+    s.move(1918, 500);
+    s.tick();
+    assert.deepEqual(s.warps, [[-1918, 500]]);
+    assert.equal(motions(s).at(-1), '1918 500', 'the scene sees where the pointer is, not where it was warped to');
+    s.move(-1917, 500);
+    s.tick();
+    assert.equal(motions(s).at(-1), '1919 500', 'the virtual position keeps growing past the edge');
+    s.move(-1900, 520);
+    s.tick();
+    assert.equal(motions(s).at(-1), '1936 520');
+    assert.equal(s.warps.length, 1);
+    s.forwarder.disable();
+});
+
+test('wrapping works to the left, vertically and on repeat', () => {
+    const s = setup({infinite: true});
+    s.move(-1000, 500);
+    s.tick();
+    s.setMods(BUTTON1);
+    s.tick();
+    s.move(-1919, 500);
+    s.tick();
+    assert.deepEqual(s.warps.at(-1), [1917, 500]);
+    assert.equal(motions(s).at(-1), '-1919 500');
+    s.move(1000, 1);
+    s.tick();
+    assert.deepEqual(s.warps.at(-1), [1000, 1077]);
+    assert.equal(motions(s).at(-1), '-2836 1', 'x still carries the earlier wrap, y is the unwrapped 1');
+    s.move(1918, 600);
+    s.tick();
+    assert.deepEqual(s.warps.at(-1), [-1918, 600]);
+    s.forwarder.disable();
+});
+
+test('the wrap ends with the button: the release carries the virtual position and motion is real again', () => {
+    const s = setup({infinite: true});
+    s.move(1000, 500);
+    s.tick();
+    s.setMods(BUTTON1);
+    s.tick();
+    s.move(1918, 500);
+    s.tick();
+    s.move(-1900, 500);
+    s.tick();
+    s.setMods(0);
+    s.tick();
+    assert.match(s.lines.filter(l => l.startsWith('B')).at(-1), /^B 1936 500 272 0 /);
+    s.move(-1800, 500);
+    s.tick();
+    assert.equal(motions(s).at(-1), '-1800 500');
+    s.move(-1919, 500);
+    s.tick();
+    assert.equal(s.warps.length, 1, 'no wrap without a held button');
+    s.forwarder.disable();
+});
+
+test('a drag that began on a window in front of the wallpaper never wraps', () => {
+    const s = setup({infinite: true});
+    s.move(1000, 500);
+    s.tick();
+    s.over('normal');
+    s.setMods(BUTTON1);
+    s.tick();
+    s.move(1918, 500);
+    s.tick();
+    assert.deepEqual(s.warps, []);
+    s.forwarder.disable();
+});
+
+test('an edge next to a gap in the layout does not wrap into the gap', () => {
+    const s = setup({infinite: true, monitors: [
+        {x: 0, y: 0, width: 1920, height: 1080},
+        {x: 1920, y: 0, width: 1920, height: 540},
+    ]});
+    s.move(3000, 300);
+    s.tick();
+    s.setMods(BUTTON1);
+    s.tick();
+    s.move(3000, 539);
+    s.tick();
+    assert.deepEqual(s.warps, [[3000, 2]], 'the bottom of the short monitor wraps to the top');
+    s.move(1900, 1079);
+    s.tick();
+    assert.deepEqual(s.warps.at(-1), [1900, 2]);
+    s.move(3839, 300);
+    s.tick();
+    assert.deepEqual(s.warps.at(-1), [2, 300]);
+    const before = s.warps.length;
+    s.move(3000, 1);
+    s.tick();
+    assert.equal(s.warps.length, before, 'the far side of the short monitor is a gap');
+    s.forwarder.disable();
+});
+
+test('a failing warp is reported once and the drag carries on unwrapped', () => {
+    const s = setup({infinite: true});
+    s.stage.context.get_backend = () => { throw new Error('no seat'); };
+    s.move(1000, 500);
+    s.tick();
+    s.setMods(BUTTON1);
+    s.tick();
+    s.move(1918, 500);
+    s.tick();
+    s.move(1919, 500);
+    s.tick();
+    assert.equal(motions(s).at(-1), '1919 500');
+    s.forwarder.disable();
+});
+
+test('a drag keeps its monitor and unbounded positions until the button is released', () => {
+    const s = setup();
+    const presses = [];
+    s.renderers[1]._display.send_pointer_button = (x, y, code, pressed) => presses.push([x, y, code, pressed]);
+    s.renderers[0]._display.send_pointer_button = () => assert.fail('the drag belongs to the other monitor');
+    s.launcher.writeStdin('M 1000 500 1\n');
+    s.launcher.writeStdin('B 1000 500 272 1 2\n');
+    s.launcher.writeStdin('M 2500 -40 3\n');
+    assert.deepEqual(s.writes[1].at(-1), [2500, -40], 'beyond the monitor the position is not a leave');
+    assert.deepEqual(s.writes[0].at(-1), [-1, -1], 'other monitors see nothing of the drag');
+    s.launcher.writeStdin('M -5000 -1 4\n');
+    assert.deepEqual(s.writes[1].at(-1), [-5000, -1]);
+    s.launcher.writeStdin('M -1 -1 5\n');
+    assert.notDeepEqual(s.writes[1].at(-1), [-1, -1], 'a virtual position is never mistaken for the leave marker');
+    s.launcher.writeStdin('B 2500 -40 272 0 6\n');
+    assert.deepEqual(presses, [[1000, 500, 272, true], [2500, -40, 272, false]]);
+    s.launcher.writeStdin('M 2500 -40 7\n');
+    assert.deepEqual(s.writes[1].at(-1), [-1, -1], 'after the release the monitor bounds apply again');
 });

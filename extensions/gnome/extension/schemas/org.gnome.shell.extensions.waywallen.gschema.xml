@@ -22,6 +22,18 @@
       <summary>Overlay connection / resolution / window-state on the wallpaper</summary>
     </key>
 
+    <key name="infinite-drag" type="b">
+      <default>false</default>
+      <summary>Infinite drags</summary>
+      <description>
+        While a mouse button is held on the wallpaper, a pointer pushed against
+        the edge of the screen wraps to the opposite side, and the wallpaper
+        keeps seeing the position carry on past the edge, so a drag never runs
+        out of room. Needs a waywallen daemon that accepts positions beyond the
+        picture.
+      </description>
+    </key>
+
     <key name="overview-wallpaper" type="b">
       <default>true</default>
       <summary>Show the wallpaper behind the overview</summary>
