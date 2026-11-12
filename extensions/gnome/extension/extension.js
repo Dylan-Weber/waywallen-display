@@ -15,6 +15,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {GnomeShellOverride} from './gnomeShellOverride.js';
 import {LaunchSubprocess} from './launcher.js';
+import {rendererGdkDebug} from './gdkEnv.js';
 import {WindowManager} from './windowManager.js';
 import {PointerForwarder} from './pointerForwarder.js';
 import {WindowStateMonitor} from './windowState.js';
@@ -193,6 +194,7 @@ export default class WaywallenExtension extends Extension {
         if (GLib.file_test(localeDir, GLib.FileTest.IS_DIR))
             this._currentProc.set_env('WAYWALLEN_LOCALEDIR', localeDir);
         this._currentProc.set_env('GTK_A11Y', 'none');
+        this._currentProc.set_env('GDK_DEBUG', rendererGdkDebug(GLib.getenv('GDK_DEBUG')));
 
         this._currentProc.spawnv(argv);
         this._override?.setRendererLauncher(this._currentProc);

@@ -55,6 +55,7 @@ set(_ext_files
     extension/extension.js
     extension/launcher.js
     extension/controlCodec.js
+    extension/gdkEnv.js
     extension/blur.js
     extension/gnomeShellOverride.js
     extension/wallpaper.js
