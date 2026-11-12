@@ -9,7 +9,10 @@ import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const POINTER_POLL_MS = 16;
+// How often the compositor's pointer is sampled, and the least time between two samples taken from motion events:
+// at 16 ms the wallpaper saw a new position only every 1-2 frames at 100+ fps, and a drag moved its camera in steps.
+const POINTER_POLL_MS = 4;
+const MOTION_SYNC_MIN_US = 4000;
 
 // With infinite drags the cursor is warped this far inside the opposite edge.
 const WRAP_INSET = 2;
@@ -39,6 +42,7 @@ export class PointerForwarder {
         this._pollId = 0;
         this._monitorsId = 0;
         this._lastPointer = null;
+        this._lastSyncUs = 0;
         this._heldButtons = 0;
         this._forwardedButtons = 0;
         // Virtual position = real position + offset; wrapping the cursor changes the real one only.
@@ -90,6 +94,7 @@ export class PointerForwarder {
     _syncPointer() {
         if (!this._launcher?.running)
             return;
+        this._lastSyncUs = GLib.get_monotonic_time();
         const [gx, gy, mods] = global.get_pointer();
         const x = gx | 0;
         const y = gy | 0;
@@ -197,7 +202,9 @@ export class PointerForwarder {
     _onEvent(event) {
         const PROPAGATE = Clutter.EVENT_PROPAGATE;
         if (event.type() === Clutter.EventType.MOTION) {
-            this._syncPointer();
+            // A mouse reports up to 1000 positions a second; the poll covers the ones in between.
+            if (GLib.get_monotonic_time() - this._lastSyncUs >= MOTION_SYNC_MIN_US)
+                this._syncPointer();
             return PROPAGATE;
         }
         if (!this._launcher?.running || Main.overview.visible)

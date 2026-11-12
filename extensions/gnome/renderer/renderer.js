@@ -583,6 +583,49 @@ let renderers = [];
 let dragRenderer = null;
 const heldButtons = new Set();
 
+// Motion is passed on at most once per MOTION_MIN_US, and only the newest position of a burst: a backlog of
+// stale positions would make the wallpaper's cursor lag behind the real one by as long as the backlog is deep.
+const MOTION_MIN_US = 4000;
+let lastMotionUs = 0;
+let pendingMotion = null;
+let pendingMotionId = 0;
+
+function sendMotion(gx, gy, ts) {
+    lastMotionUs = GLib.get_monotonic_time();
+    for (const r of renderers) {
+        const g = r.monitorGeom();
+        r.sendPointerMotion(gx - g.x, gy - g.y, ts, r === dragRenderer);
+    }
+}
+
+function flushPendingMotion() {
+    if (pendingMotionId) {
+        GLib.source_remove(pendingMotionId);
+        pendingMotionId = 0;
+    }
+    if (pendingMotion) {
+        const [gx, gy, ts] = pendingMotion;
+        pendingMotion = null;
+        sendMotion(gx, gy, ts);
+    }
+}
+
+function queueMotion(gx, gy, ts) {
+    const wait = MOTION_MIN_US - (GLib.get_monotonic_time() - lastMotionUs);
+    if (wait <= 0 && !pendingMotion) {
+        sendMotion(gx, gy, ts);
+        return;
+    }
+    pendingMotion = [gx, gy, ts];
+    if (!pendingMotionId) {
+        pendingMotionId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.max(1, Math.ceil(wait / 1000)), () => {
+            pendingMotionId = 0;
+            flushPendingMotion();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+}
+
 function dispatchInput(line) {
     const f = line.split(' ');
     const gx = parseFloat(f[1]);
@@ -590,13 +633,11 @@ function dispatchInput(line) {
     if (!Number.isFinite(gx) || !Number.isFinite(gy))
         return;
     if (f[0] === 'M') {
-        const ts = parseInt(f[3]) || 0;
-        for (const r of renderers) {
-            const g = r.monitorGeom();
-            r.sendPointerMotion(gx - g.x, gy - g.y, ts, r === dragRenderer);
-        }
+        queueMotion(gx, gy, parseInt(f[3]) || 0);
         return;
     }
+    // a button or axis must not overtake the motion before it
+    flushPendingMotion();
     const r = (dragRenderer && f[0] === 'B') ? dragRenderer : renderers.find(rr => {
         const g = rr.monitorGeom();
         return gx >= g.x && gx < g.x + g.width &&

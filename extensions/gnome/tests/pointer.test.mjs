@@ -28,8 +28,10 @@ const TWO_MONITORS = [
 
 function setup({infinite = false, monitors = TWO_MONITORS} = {}) {
     const timers = new Map();
+    const rendererTimers = new Map();
     let nextTimer = 1;
     let timestamp = 0;
+    let clockStep = 5000;
     let position = [-1800, 100];
     let mods = 0;
     class WindowActor {
@@ -56,7 +58,7 @@ function setup({infinite = false, monitors = TWO_MONITORS} = {}) {
             return id;
         },
         source_remove(id) { assert.ok(timers.delete(id)); },
-        get_monotonic_time() { return ++timestamp; },
+        get_monotonic_time() { timestamp += clockStep; return timestamp; },
     };
     const Clutter = {
         EVENT_PROPAGATE: 'propagate',
@@ -80,7 +82,17 @@ function setup({infinite = false, monitors = TWO_MONITORS} = {}) {
     const renderers = [];
     const {MonitorRenderer, dispatchInput} = vm.runInNewContext(
         `${classSource}\n${dispatchSource}\n({MonitorRenderer, dispatchInput})`,
-        {renderers, monitorKey: (_monitor, index) => String(index), logIndexed() {}, trace() {}, GLib: {get_monotonic_time: () => 0},
+        {renderers, monitorKey: (_monitor, index) => String(index), logIndexed() {}, trace() {}, GLib: {
+            PRIORITY_DEFAULT: 0,
+            SOURCE_REMOVE: false,
+            get_monotonic_time: () => timestamp,
+            timeout_add(_priority, _delay, callback) {
+                const id = nextTimer++;
+                rendererTimers.set(id, callback);
+                return id;
+            },
+            source_remove(id) { assert.ok(rendererTimers.delete(id)); },
+        },
             SnapshotHints: class { onBinding() {} onFrame() { return false; } }});
     const writes = [[], []];
     for (const [index, x, scale] of [[0, -1920, 2], [1, 0, 1]]) {
@@ -99,7 +111,10 @@ function setup({infinite = false, monitors = TWO_MONITORS} = {}) {
     forwarder.enable();
     forwarder.setLauncher(launcher);
     return {
-        forwarder, launcher, renderers, writes, lines, timers, stage, Main, warps,
+        forwarder, launcher, renderers, writes, lines, timers, rendererTimers, stage, Main, warps, dispatchInput,
+        setClockStep(value) { clockStep = value; },
+        advance(us) { timestamp += us; },
+        runRendererTimers() { for (const [id, callback] of [...rendererTimers]) { rendererTimers.delete(id); callback(); } },
         move(x, y) { position = [x, y]; },
         setMods(value) { mods = value; },
         over(kind) { under = kind === 'desktop' ? windowGroup : kind === 'desktop-window' ? new WindowActor('desktop'): kind === 'bar_' ? null : kind === 'bar' ? {get_parent: () => null} : new WindowActor(kind); },
@@ -430,20 +445,70 @@ test('a failing warp is reported once and the drag carries on unwrapped', () => 
 
 test('a drag keeps its monitor and unbounded positions until the button is released', () => {
     const s = setup();
+    const send = line => { s.advance(5000); s.launcher.writeStdin(line); };
     const presses = [];
     s.renderers[1]._display.send_pointer_button = (x, y, code, pressed) => presses.push([x, y, code, pressed]);
     s.renderers[0]._display.send_pointer_button = () => assert.fail('the drag belongs to the other monitor');
-    s.launcher.writeStdin('M 1000 500 1\n');
-    s.launcher.writeStdin('B 1000 500 272 1 2\n');
-    s.launcher.writeStdin('M 2500 -40 3\n');
+    send('M 1000 500 1\n');
+    send('B 1000 500 272 1 2\n');
+    send('M 2500 -40 3\n');
     assert.deepEqual(s.writes[1].at(-1), [2500, -40], 'beyond the monitor the position is not a leave');
     assert.deepEqual(s.writes[0].at(-1), [-1, -1], 'other monitors see nothing of the drag');
-    s.launcher.writeStdin('M -5000 -1 4\n');
+    send('M -5000 -1 4\n');
     assert.deepEqual(s.writes[1].at(-1), [-5000, -1]);
-    s.launcher.writeStdin('M -1 -1 5\n');
+    send('M -1 -1 5\n');
     assert.notDeepEqual(s.writes[1].at(-1), [-1, -1], 'a virtual position is never mistaken for the leave marker');
-    s.launcher.writeStdin('B 2500 -40 272 0 6\n');
+    send('B 2500 -40 272 0 6\n');
     assert.deepEqual(presses, [[1000, 500, 272, true], [2500, -40, 272, false]]);
-    s.launcher.writeStdin('M 2500 -40 7\n');
+    send('M 2500 -40 7\n');
     assert.deepEqual(s.writes[1].at(-1), [-1, -1], 'after the release the monitor bounds apply again');
+});
+
+test('the pointer is polled every 4 ms and motion events cannot flood the sampling', () => {
+    const s = setup();
+    assert.equal(s.timers.size, 1);
+    s.setClockStep(1);
+    const before = s.lines.length;
+    for (let i = 0; i < 200; i++) {
+        s.move(-1800 + i, 100);
+        s.stage.emit('captured-event', {type: () => 'motion'});
+    }
+    assert.ok(s.lines.length - before <= 1, `${s.lines.length - before} lines for 200 motion events inside 4 ms`);
+    s.setClockStep(5000);
+    s.tick();
+    assert.equal(s.lines.at(-1).split(' ')[1], String(-1800 + 199), 'the poll sends the newest position');
+    s.forwarder.disable();
+});
+
+test('the renderer passes on only the newest of motion lines that arrive within 4 ms', () => {
+    const s = setup();
+    s.advance(10000);
+    const first = s.writes[1].length;
+    s.dispatchInput('M 10 10 1');
+    assert.equal(s.writes[1].length, first + 1, 'a motion after a quiet spell goes through at once');
+    s.dispatchInput('M 11 10 2');
+    s.dispatchInput('M 12 10 3');
+    s.dispatchInput('M 13 10 4');
+    assert.equal(s.writes[1].length, first + 1, 'the burst waits');
+    assert.equal(s.rendererTimers.size, 1);
+    s.advance(4000);
+    s.runRendererTimers();
+    assert.equal(s.writes[1].length, first + 2);
+    assert.deepEqual(s.writes[1].at(-1), [13, 10], 'only the newest position is sent');
+    s.forwarder.disable();
+});
+
+test('a button line is never sent before the motion that preceded it', () => {
+    const s = setup();
+    s.advance(10000);
+    const order = [];
+    s.renderers[1]._display.send_pointer_motion = (x, y) => order.push(['motion', x, y]);
+    s.renderers[1]._display.send_pointer_button = (x, y, code, pressed) => order.push(['button', pressed]);
+    s.dispatchInput('M 20 20 1');
+    s.dispatchInput('M 21 20 2');
+    s.dispatchInput('B 21 20 272 1 3');
+    assert.deepEqual(order.map(e => e[0]), ['motion', 'motion', 'button']);
+    assert.deepEqual(order[1], ['motion', 21, 20]);
+    assert.equal(s.rendererTimers.size, 0, 'the pending timer is cancelled');
+    s.forwarder.disable();
 });
