@@ -63,5 +63,36 @@
       </description>
     </key>
 
+    <key name="startup-snapshot" type="b">
+      <default>true</default>
+      <summary>Show a picture of the wallpaper while it loads</summary>
+      <description>
+        Save a picture of each monitor's wallpaper shortly after it starts,
+        and show it at the next login (or daemon start) until the live
+        wallpaper's first frame, then crossfade. Not shown when the daemon's
+        safe mode skipped restoring the wallpaper.
+      </description>
+    </key>
+
+    <key name="snapshot-system-background" type="b">
+      <default>false</default>
+      <summary>Use the wallpaper picture as the GNOME background</summary>
+      <description>
+        Point org.gnome.desktop.background at the saved picture of the primary
+        monitor, so the session's first frame and the lock screen already show
+        the wallpaper. The previous background is restored when this is turned
+        off.
+      </description>
+    </key>
+
+    <key name="saved-background" type="as">
+      <default>[]</default>
+      <summary>Background pictures to restore</summary>
+      <description>
+        picture-uri and picture-uri-dark from before snapshot-system-background
+        replaced them. Internal.
+      </description>
+    </key>
+
   </schema>
 </schemalist>

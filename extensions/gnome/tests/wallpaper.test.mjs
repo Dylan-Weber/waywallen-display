@@ -19,8 +19,19 @@ class Actor {
     }
     disconnect(id) { assert.ok(this.handlers.delete(id)); }
     add_child(child) { this.children.add(child); child.parent = this; }
+    insert_child_below(child, sibling) {
+        assert.ok(this.children.has(sibling));
+        this.add_child(child);
+        child.below = sibling;
+    }
+    add_constraint(constraint) { (this.constraints ??= []).push(constraint); }
     set_style() {}
-    ease(props) { assert.ok(!this.disposed); this.opacity = props.opacity; }
+    ease(props) {
+        assert.ok(!this.disposed);
+        this.eased = (this.eased ?? 0) + 1;
+        this.opacity = props.opacity;
+        props.onComplete?.();
+    }
     remove_all_transitions() { assert.ok(!this.disposed); }
     destroy() {
         assert.ok(!this.disposed, 'actor destroyed twice');
@@ -59,7 +70,11 @@ function setup() {
         .replace(/^export /gm, '');
     const Wallpaper = vm.runInNewContext(`${source}\n({LiveWallpaper, WallpaperRole, APPLICATION_ID})`, {
         St: {Widget: Actor}, GObject: {registerClass: klass => klass}, GLib,
-        Clutter: {Clone: Actor, FixedLayout: class {}, BinLayout: class {}, AnimationMode: {}},
+        Clutter: {
+            Clone: Actor, FixedLayout: class {}, BinLayout: class {}, AnimationMode: {},
+            BindConstraint: class { constructor(props) { Object.assign(this, props); } },
+            BindCoordinate: {SIZE: 'size'},
+        },
         BlurController: class { setState() {} destroy() {} },
         PauseEffectKind: {BLUR: 'blur'},
         global: {display: {
@@ -67,16 +82,27 @@ function setup() {
             list_all_windows: () => windows.filter(w => !w.disposed).map(w => w.meta_window),
         }},
     });
-    function renderer() {
-        const actor = new Actor({meta_window: {
-            title: `@${Wallpaper.APPLICATION_ID}!{"presentationReady":true}`,
+    function renderer({contentReady} = {}) {
+        const hint = contentReady === undefined
+            ? {presentationReady: true}
+            : {presentationReady: true, contentReady};
+        const metaWindow = new Actor({
+            title: `@${Wallpaper.APPLICATION_ID}!${JSON.stringify(hint)}`,
             get_monitor: () => 0,
-        }});
+        });
+        const actor = new Actor({meta_window: metaWindow});
+        metaWindow.setContentReady = () => {
+            metaWindow.title = `@${Wallpaper.APPLICATION_ID}!` +
+                JSON.stringify({presentationReady: true, contentReady: true});
+            for (const h of [...metaWindow.handlers.values()])
+                if (h.name === 'notify::title') h.callback(metaWindow);
+        };
         actor.meta_window.get_compositor_private = () => actor;
         windows.push(actor);
         return {actor, launcher: {ownsWindow: window => window === actor.meta_window}};
     }
-    function wallpaper(launcher, available = true, role = Wallpaper.WallpaperRole.Desktop) {
+    function wallpaper(launcher, available = true, role = Wallpaper.WallpaperRole.Desktop,
+        placeholder = null, instantReveal = false) {
         const background = new Actor({monitor: 0});
         const content = {brightness: 0.5, vignette: false};
         Object.defineProperty(background, 'content', {get() {
@@ -84,11 +110,24 @@ function setup() {
             return content;
         }});
         const actor = new Wallpaper.LiveWallpaper(background, role, available, launcher,
-            destroyed => actors.delete(destroyed));
+            destroyed => actors.delete(destroyed), placeholder, instantReveal);
         actors.add(actor);
         return {actor, background, content};
     }
-    return {renderer, wallpaper, timers, actors, flush() {
+    function placeholder(path = '/cache/wallpaper-0_0_5120x1440-1.png') {
+        const p = {
+            path, created: [], reveals: 0,
+            pathFor: monitorIndex => (monitorIndex === 0 ? p.path : null),
+            createActor(file, monitorIndex) {
+                const a = new Actor({file, monitorIndex, opacity: 255});
+                p.created.push(a);
+                return a;
+            },
+            revealed() { p.reveals++; },
+        };
+        return p;
+    }
+    return {renderer, wallpaper, placeholder, timers, actors, flush() {
         for (const [id, callback] of [...timers]) {
             timers.delete(id);
             assert.equal(callback(), false);
@@ -202,5 +241,142 @@ test('launcher replacement cannot retain the previous renderer clone', () => {
     assert.ok(clone.disposed);
     assert.equal(old.actor.handlers.size, 0);
     assert.equal(actor._cloneActor.source, next.actor);
+    background.destroy();
+});
+
+test('a desktop wallpaper shows the snapshot instead of black until the renderer is up', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const {actor, background} = s.wallpaper(null, false, 'desktop', p);
+    assert.equal(p.created.length, 1);
+    const snap = p.created[0];
+    assert.equal(snap.file, p.path);
+    assert.ok(actor.children.has(snap));
+    background.destroy();
+    assert.ok(snap.disposed);
+});
+
+test('the clone stays hidden over the snapshot until the first frame, then crossfades', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const r = s.renderer({contentReady: false});
+    const {actor, background} = s.wallpaper(r.launcher, false, 'desktop', p);
+    actor.setRendererAvailable(true);
+    const clone = actor._cloneActor;
+    assert.equal(clone.source, r.actor);
+    assert.equal(clone.opacity, 0, 'no fade into an empty window');
+    assert.equal(p.reveals, 0);
+    assert.ok(!p.created[0].disposed);
+    r.actor.meta_window.setContentReady();
+    assert.equal(clone.opacity, 255);
+    assert.ok(p.created[0].disposed, 'snapshot dropped after the crossfade');
+    assert.equal(p.reveals, 1);
+    assert.equal(r.actor.meta_window.handlers.size, 0, 'title watch removed');
+    background.destroy();
+});
+
+test('a renderer that already has a frame is revealed at once', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const r = s.renderer({contentReady: true});
+    const {actor, background} = s.wallpaper(r.launcher, true, 'desktop', p);
+    assert.equal(actor._cloneActor.opacity, 255);
+    assert.ok(p.created[0].disposed);
+    assert.equal(p.reveals, 1);
+    background.destroy();
+});
+
+test('a cancelled placeholder fades out and shows whatever the renderer has', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const r = s.renderer({contentReady: false});
+    const {actor, background} = s.wallpaper(r.launcher, true, 'desktop', p);
+    assert.equal(actor._cloneActor.opacity, 0);
+    p.path = null;
+    actor.cancelPlaceholder();
+    assert.ok(p.created[0].disposed);
+    assert.equal(actor._cloneActor.opacity, 255);
+    assert.equal(r.actor.meta_window.handlers.size, 0);
+    assert.equal(p.reveals, 0, 'a cancel is not a reveal');
+    background.destroy();
+});
+
+test('renderers without the content hint keep the old immediate fade', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const r = s.renderer();
+    const {actor, background} = s.wallpaper(r.launcher, true, 'desktop', p);
+    assert.equal(actor._cloneActor.opacity, 255);
+    assert.ok(p.created[0].disposed);
+    background.destroy();
+});
+
+test('overview backgrounds never show the snapshot', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const {background} = s.wallpaper(null, false, 'other', p);
+    assert.equal(p.created.length, 0);
+    background.destroy();
+});
+
+test('a wallpaper destroyed while waiting for the first frame drops its title watch', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const r = s.renderer({contentReady: false});
+    const {background} = s.wallpaper(r.launcher, true, 'desktop', p);
+    assert.equal(r.actor.meta_window.handlers.size, 1);
+    background.destroy();
+    assert.equal(r.actor.meta_window.handlers.size, 0);
+    assert.ok(p.created[0].disposed);
+});
+
+test('a renderer that goes away before its first frame keeps the snapshot up', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const r = s.renderer({contentReady: false});
+    const {actor, background} = s.wallpaper(r.launcher, true, 'desktop', p);
+    actor.setRendererAvailable(false);
+    assert.equal(actor._cloneActor, null);
+    assert.ok(!p.created[0].disposed, 'the extension decides when to give up');
+    assert.equal(r.actor.meta_window.handlers.size, 0);
+    background.destroy();
+});
+
+test('the snapshot fills the wallpaper and a re-armed one goes under the live clone', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const r = s.renderer({contentReady: true});
+    const {actor, background} = s.wallpaper(r.launcher, true, 'desktop', p);
+    assert.deepEqual(p.created[0].constraints.map(c => [c.source, c.coordinate]),
+        [[actor, 'size']]);
+    assert.ok(p.created[0].disposed);
+    actor.showPlaceholder();
+    const again = p.created[1];
+    assert.equal(again.below, actor._cloneActor);
+    background.destroy();
+});
+
+test('a wallpaper replacing a live one shows the clone without a fade from black', () => {
+    // GNOME swaps background actors when org.gnome.desktop.background changes
+    // and fades the old one out over the new one.
+    const s = setup();
+    const r = s.renderer({contentReady: true});
+    const old = s.wallpaper(r.launcher, true, 'desktop');
+    assert.equal(old.actor.live, true);
+    const next = s.wallpaper(r.launcher, true, 'desktop', null, old.actor.live);
+    assert.equal(next.actor._cloneActor.opacity, 255);
+    assert.equal(next.actor._cloneActor.eased ?? 0, 0);
+    old.background.destroy();
+    next.background.destroy();
+});
+
+test('a wallpaper still waiting for its first frame is not live', () => {
+    const s = setup();
+    const p = s.placeholder();
+    const r = s.renderer({contentReady: false});
+    const {actor, background} = s.wallpaper(r.launcher, true, 'desktop', p);
+    assert.equal(actor.live, false);
+    r.actor.meta_window.setContentReady();
+    assert.equal(actor.live, true);
     background.destroy();
 });

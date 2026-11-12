@@ -3,6 +3,7 @@ const FRAME_TYPES = new Set([
     'presentation-snapshot',
     'presentation-state',
     'reset',
+    'snapshot-hint',
     'window-observation-config',
 ]);
 
@@ -70,6 +71,7 @@ export function validateControlFrame(frame) {
         validateState(frame.state);
         break;
     case 'reset':
+    case 'snapshot-hint':
         break;
     }
     return frame;

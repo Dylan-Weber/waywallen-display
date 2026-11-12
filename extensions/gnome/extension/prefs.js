@@ -114,6 +114,29 @@ export default class WaywallenPrefs extends ExtensionPreferences {
             ovGroup.add(bmsRow);
         }
 
+        // Startup: a saved picture of the wallpaper covers its load time.
+        const startGroup = new Adw.PreferencesGroup({title: _('Startup')});
+        page.add(startGroup);
+
+        const snapshotRow = new Adw.SwitchRow({
+            title: _('Show a picture while the wallpaper loads'),
+            subtitle: _('At login, show the last picture of the wallpaper and crossfade to it once it runs.'),
+        });
+        settings.bind('startup-snapshot', snapshotRow, 'active',
+            Gio.SettingsBindFlags.DEFAULT);
+        startGroup.add(snapshotRow);
+
+        const systemRow = new Adw.SwitchRow({
+            title: _('Use the picture as the GNOME background'),
+            subtitle: _('The session and the lock screen start with the wallpaper instead of the GNOME background, which is restored when this is off.'),
+        });
+        settings.bind('snapshot-system-background', systemRow, 'active',
+            Gio.SettingsBindFlags.DEFAULT);
+        const syncStartupControls = () => systemRow.set_sensitive(snapshotRow.active);
+        snapshotRow.connect('notify::active', syncStartupControls);
+        syncStartupControls();
+        startGroup.add(systemRow);
+
         // --- Advanced ---
         const advGroup = new Adw.PreferencesGroup({title: _('Advanced')});
         page.add(advGroup);
