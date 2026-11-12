@@ -445,7 +445,7 @@ test('a failing warp is reported once and the drag carries on unwrapped', () => 
 
 test('a drag keeps its monitor and unbounded positions until the button is released', () => {
     const s = setup();
-    const send = line => { s.advance(5000); s.launcher.writeStdin(line); };
+    const send = line => { s.advance(6000); s.launcher.writeStdin(line); };
     const presses = [];
     s.renderers[1]._display.send_pointer_button = (x, y, code, pressed) => presses.push([x, y, code, pressed]);
     s.renderers[0]._display.send_pointer_button = () => assert.fail('the drag belongs to the other monitor');
