@@ -76,7 +76,7 @@ function setup({infinite = false, monitors = TWO_MONITORS} = {}) {
     // without creating GTK windows or starting the application.
     const rendererSource = readFileSync(new URL('../renderer/renderer.js', import.meta.url), 'utf8');
     const classSource = rendererSource.slice(rendererSource.indexOf('class MonitorRenderer'), rendererSource.indexOf('\nconst opts ='));
-    const dispatchSource = rendererSource.slice(rendererSource.indexOf('function dispatchInput('), rendererSource.indexOf('function readInputStdin('));
+    const dispatchSource = rendererSource.slice(rendererSource.indexOf('let dragRenderer'), rendererSource.indexOf('function readInputStdin('));
     const renderers = [];
     const {MonitorRenderer, dispatchInput} = vm.runInNewContext(
         `${classSource}\n${dispatchSource}\n({MonitorRenderer, dispatchInput})`,

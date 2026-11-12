@@ -450,12 +450,14 @@ class MonitorRenderer {
     }
 
     // x,y are logical monitor-local; daemon wants physical, so scale up.
-    sendPointerMotion(x, y, ts) {
+    // A drag (`unbounded`) reports where the pointer would be past the monitor's edges too.
+    sendPointerMotion(x, y, ts, unbounded = false) {
         const s = this._scale || 1;
         const g = this.monitorGeom();
-        const inside = x >= 0 && y >= 0 && x < g.width && y < g.height;
+        const inside = unbounded || (x >= 0 && y >= 0 && x < g.width && y < g.height);
         const px = inside ? x * s : -1;
-        const py = inside ? y * s : -1;
+        // (-1, -1) means the pointer left; a position that lands on it is nudged off.
+        const py = inside ? (px === -1 && y * s === -1 ? -1.5 : y * s) : -1;
         const previous = this._pointerMotion;
         this._pointerMotion = [px, py, ts];
         if (previous?.[0] === px && previous?.[1] === py)
@@ -550,6 +552,11 @@ let renderers = [];
 //   A gx gy dx dy ts           axis
 //   W gx gy flags              window-state
 //   R gx gy config_generation  presentation snapshot accepted by Shell
+// The monitor a held button was pressed on, and which buttons are held: the drag follows the pointer
+// past the monitor's edges, on the extension's unbounded positions.
+let dragRenderer = null;
+const heldButtons = new Set();
+
 function dispatchInput(line) {
     const f = line.split(' ');
     const gx = parseFloat(f[1]);
@@ -560,17 +567,28 @@ function dispatchInput(line) {
         const ts = parseInt(f[3]) || 0;
         for (const r of renderers) {
             const g = r.monitorGeom();
-            r.sendPointerMotion(gx - g.x, gy - g.y, ts);
+            r.sendPointerMotion(gx - g.x, gy - g.y, ts, r === dragRenderer);
         }
         return;
     }
-    const r = renderers.find(rr => {
+    const r = (dragRenderer && f[0] === 'B') ? dragRenderer : renderers.find(rr => {
         const g = rr.monitorGeom();
         return gx >= g.x && gx < g.x + g.width &&
                gy >= g.y && gy < g.y + g.height;
     });
     if (!r)
         return;
+    if (f[0] === 'B') {
+        const code = parseInt(f[3]) || 0;
+        if (f[4] === '1') {
+            heldButtons.add(code);
+            dragRenderer ??= r;
+        } else {
+            heldButtons.delete(code);
+            if (!heldButtons.size)
+                dragRenderer = null;
+        }
+    }
     const g = r.monitorGeom();
     const lx = gx - g.x;
     const ly = gy - g.y;
