@@ -522,6 +522,8 @@ for (const [name, from, to] of [
     ['right of the layout', [1925, 500], [-1918, 500]],
     ['above the layout', [0, -5], [0, 1077]],
     ['below the layout', [0, 1085], [0, 2]],
+    ['far right of the layout (a fast swipe)', [1990, 640], [-1918, 640]],
+    ['far left of the layout (a fast swipe)', [-1990, 640], [1917, 640]],
 ]) {
     test(`a pointer ${name} wraps to the opposite edge`, () => {
         const s = setup({infinite: true});
