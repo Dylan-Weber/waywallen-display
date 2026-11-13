@@ -512,3 +512,26 @@ test('a button line is never sent before the motion that preceded it', () => {
     assert.equal(s.rendererTimers.size, 0, 'the pending timer is cancelled');
     s.forwarder.disable();
 });
+
+// Measured on the desktop (run C): a drag at the left edge reported the pointer a few pixels outside the layout
+// (x = -5). Both "is x+2 outside" and "is x-2 outside" are true out there, and the right-edge branch was taken: the
+// pointer was thrown 7 px back inside, the virtual position stayed pinned and the drag stopped until the pointer
+// came back from the right. A position outside the layout belongs to the edge it is beyond.
+for (const [name, from, to] of [
+    ['left of the layout', [-1925, 500], [1917, 500]],
+    ['right of the layout', [1925, 500], [-1918, 500]],
+    ['above the layout', [0, -5], [0, 1077]],
+    ['below the layout', [0, 1085], [0, 2]],
+]) {
+    test(`a pointer ${name} wraps to the opposite edge`, () => {
+        const s = setup({infinite: true});
+        s.move(0, 500);
+        s.tick();
+        s.setMods(BUTTON1);
+        s.tick();
+        s.move(...from);
+        s.tick();
+        assert.deepEqual(s.warps.at(-1), to);
+        s.forwarder.disable();
+    });
+}

@@ -174,16 +174,19 @@ export class PointerForwarder {
         const top = Math.min(...monitors.map(m => m.y));
         const right = Math.max(...monitors.map(m => m.x + m.width)) - 1;
         const bottom = Math.max(...monitors.map(m => m.y + m.height)) - 1;
-        let nx = x;
-        let ny = y;
-        if (!this._inAnyMonitor(x + WRAP_INSET, y))
-            nx = left + WRAP_INSET;
-        else if (!this._inAnyMonitor(x - WRAP_INSET, y))
-            nx = right - WRAP_INSET;
-        if (!this._inAnyMonitor(x, y + WRAP_INSET))
-            ny = top + WRAP_INSET;
-        else if (!this._inAnyMonitor(x, y - WRAP_INSET))
-            ny = bottom - WRAP_INSET;
+        // Inside the layout an edge is where the next step leaves every monitor. The pointer can also be sampled a
+        // few pixels outside the layout (seen at the left edge); there both probes fail, and which edge it is
+        // beyond must come from the bounds, or it is thrown back inside, its virtual position stays pinned and the
+        // drag stops.
+        const inX = x >= left && x <= right;
+        const inY = y >= top && y <= bottom;
+        const inside = inX && inY;
+        const hiX = x > right || (inside && !this._inAnyMonitor(x + WRAP_INSET, y));
+        const loX = x < left || (inside && !this._inAnyMonitor(x - WRAP_INSET, y));
+        const hiY = y > bottom || (inside && !this._inAnyMonitor(x, y + WRAP_INSET));
+        const loY = y < top || (inside && !this._inAnyMonitor(x, y - WRAP_INSET));
+        const nx = hiX ? left + WRAP_INSET : loX ? right - WRAP_INSET : x;
+        const ny = hiY ? top + WRAP_INSET : loY ? bottom - WRAP_INSET : y;
         // The far side must be on a screen, or the cursor would be left in a gap of the layout.
         if ((nx === x && ny === y) || !this._inAnyMonitor(nx, ny))
             return;
