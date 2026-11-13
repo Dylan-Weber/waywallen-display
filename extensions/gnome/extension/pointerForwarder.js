@@ -6,6 +6,7 @@
 
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
@@ -48,6 +49,41 @@ export class PointerForwarder {
         // Virtual position = real position + offset; wrapping the cursor changes the real one only.
         this._offset = [0, 0];
         this._wrapFailed = false;
+        this._traceFile = null;
+        this._traceBuf = [];
+        this._traceId = 0;
+        this._lastWarpUs = 0;
+    }
+
+    // Diagnostics for the drag: if ~/.cache/ww-pointer-trace names a file, every warp, button transition,
+    // sampling gap above 40 ms and the samples just after a warp are appended to it (flushed once a second).
+    _initTrace() {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(`${GLib.get_home_dir()}/.cache/ww-pointer-trace`);
+            if (!ok)
+                return;
+            this._traceFile = new TextDecoder().decode(bytes).trim();
+            this._traceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+                this._flushTrace();
+                return GLib.SOURCE_CONTINUE;
+            });
+        } catch (_e) { this._traceFile = null; }
+    }
+
+    _trace(msg) {
+        if (this._traceFile)
+            this._traceBuf.push(`${GLib.get_monotonic_time()} ${msg}\n`);
+    }
+
+    _flushTrace() {
+        if (!this._traceFile || !this._traceBuf.length)
+            return;
+        try {
+            const out = Gio.File.new_for_path(this._traceFile).append_to(Gio.FileCreateFlags.NONE, null);
+            out.write_all(new TextEncoder().encode(this._traceBuf.join('')), null);
+            out.close(null);
+        } catch (_e) { /* diagnostics only */ }
+        this._traceBuf = [];
     }
 
     setLauncher(launcher) {
@@ -60,6 +96,7 @@ export class PointerForwarder {
     }
 
     enable() {
+        this._initTrace();
         this._capturedId = global.stage.connect('captured-event',
             (_actor, event) => this._onEvent(event));
         // Shell can sample the compositor's pointer even when client windows
@@ -87,6 +124,11 @@ export class PointerForwarder {
             Main.layoutManager.disconnect(this._monitorsId);
             this._monitorsId = 0;
         }
+        if (this._traceId) {
+            GLib.source_remove(this._traceId);
+            this._traceId = 0;
+        }
+        this._flushTrace();
         this._launcher = null;
         this._lastPointer = null;
     }
@@ -94,8 +136,13 @@ export class PointerForwarder {
     _syncPointer() {
         if (!this._launcher?.running)
             return;
-        this._lastSyncUs = GLib.get_monotonic_time();
+        const nowUs = GLib.get_monotonic_time();
+        if (this._traceFile && this._lastSyncUs && nowUs - this._lastSyncUs > 40000)
+            this._trace(`gap ${(nowUs - this._lastSyncUs) / 1000 | 0}ms`);
+        this._lastSyncUs = nowUs;
         const [gx, gy, mods] = global.get_pointer();
+        if (this._traceFile && this._forwardedButtons && nowUs - this._lastWarpUs < 500000)
+            this._trace(`sample-after-warp real=${gx},${gy} offset=${this._offset} mods=${mods}`);
         const x = gx | 0;
         const y = gy | 0;
         this._syncButtons(x, y, mods | 0);
@@ -141,7 +188,10 @@ export class PointerForwarder {
         if ((nx === x && ny === y) || !this._inAnyMonitor(nx, ny))
             return;
         try {
+            const before = GLib.get_monotonic_time();
             global.stage.context.get_backend().get_default_seat().warp_pointer(nx, ny);
+            this._lastWarpUs = GLib.get_monotonic_time();
+            this._trace(`warp ${x},${y} -> ${nx},${ny} took ${this._lastWarpUs - before}us offset=${this._offset}`);
         } catch (e) {
             this._wrapFailed = true;
             console.error(`waywallen: infinite drag cannot warp the pointer: ${e}`);
@@ -192,6 +242,7 @@ export class PointerForwarder {
                     continue;
                 this._forwardedButtons &= ~mask;
             }
+            this._trace(`button ${code} ${isHeld ? 'down' : 'up'} at ${x},${y} offset=${this._offset} mods=${mods} forwarded=${this._forwardedButtons}`);
             this._launcher.writeStdin(`B ${x + this._offset[0]} ${y + this._offset[1]} ${code} ${isHeld ? 1 : 0} ${ts}\n`);
         }
         this._heldButtons = held;
