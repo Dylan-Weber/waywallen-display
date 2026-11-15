@@ -289,15 +289,46 @@ test('a renderer that already has a frame is revealed at once', () => {
 test('a cancelled placeholder fades out and shows whatever the renderer has', () => {
     const s = setup();
     const p = s.placeholder();
-    const r = s.renderer({contentReady: false});
-    const {actor, background} = s.wallpaper(r.launcher, true, 'desktop', p);
-    assert.equal(actor._cloneActor.opacity, 0);
+    const r = s.renderer({contentReady: true});
+    const {actor, background} = s.wallpaper(r.launcher, false, 'desktop', p);
+    actor.setRendererAvailable(true);
     p.path = null;
     actor.cancelPlaceholder();
     assert.ok(p.created[0].disposed);
     assert.equal(actor._cloneActor.opacity, 255);
     assert.equal(r.actor.meta_window.handlers.size, 0);
+    background.destroy();
+});
+
+test('a cancelled placeholder over an empty renderer leaves black, not the white window', () => {
+    // Safe mode cancels the placeholder and binds no wallpaper.
+    const s = setup();
+    const p = s.placeholder();
+    const r = s.renderer({contentReady: false});
+    const {actor, background, content} = s.wallpaper(r.launcher, true, 'desktop', p);
+    assert.equal(actor._cloneActor.opacity, 0);
+    p.path = null;
+    actor.cancelPlaceholder();
+    assert.ok(p.created[0].disposed);
+    assert.equal(actor._cloneActor.opacity, 0);
+    assert.equal(content.brightness, 0);
     assert.equal(p.reveals, 0, 'a cancel is not a reveal');
+    r.actor.meta_window.setContentReady();
+    assert.equal(actor._cloneActor.opacity, 255);
+    assert.equal(r.actor.meta_window.handlers.size, 0);
+    background.destroy();
+});
+
+test('without a snapshot an empty renderer window stays hidden until its first frame', () => {
+    const s = setup();
+    const r = s.renderer({contentReady: false});
+    const {actor, background, content} = s.wallpaper(r.launcher, true, 'desktop');
+    assert.equal(actor._cloneActor.opacity, 0);
+    assert.equal(content.brightness, 0);
+    assert.equal(actor.live, false);
+    r.actor.meta_window.setContentReady();
+    assert.equal(actor._cloneActor.opacity, 255);
+    assert.equal(actor.live, true);
     background.destroy();
 });
 
