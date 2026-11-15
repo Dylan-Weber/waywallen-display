@@ -139,8 +139,8 @@ class LiveWallpaper extends St.Widget {
         }
     }
 
-    // The placeholder gave up (timeout, renderer died, safe mode): show
-    // whatever the renderer has, as without a placeholder.
+    // The placeholder gave up (timeout, renderer died, safe mode): carry on
+    // as without a placeholder, from black until the renderer's first frame.
     cancelPlaceholder() {
         if (this._wwDestroyed || !this._placeholderActor)
             return;
@@ -155,8 +155,12 @@ class LiveWallpaper extends St.Widget {
                 try { actor.destroy(); } catch (_e) {}
             },
         });
-        if (this._cloneActor)
+        if (!this._cloneActor)
+            return;
+        if (rendererContentReady(this._sourceActor))
             this._revealClone(false);
+        else
+            this._watchTitle(this._sourceActor);
     }
 
     _watchTitle(renderer) {
@@ -264,7 +268,9 @@ class LiveWallpaper extends St.Widget {
                 this._applyPresentation();
             }
             this.opacity = 255;
-            if (this._placeholderActor && !rendererContentReady(renderer))
+            // An empty renderer window is a plain GTK window (white): keep
+            // the snapshot or the black fallback until its first frame.
+            if (!rendererContentReady(renderer))
                 this._watchTitle(renderer);
             else
                 this._revealClone(true);
@@ -375,7 +381,7 @@ class LiveWallpaper extends St.Widget {
             return;
         }
         if (this._cloneActor) {
-            if (this._placeholderActor && !rendererContentReady(this._sourceActor))
+            if (!rendererContentReady(this._sourceActor))
                 this._watchTitle(this._sourceActor);
             else
                 this._revealClone(true);
